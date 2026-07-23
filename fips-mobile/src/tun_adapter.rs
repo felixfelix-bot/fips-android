@@ -17,6 +17,8 @@ use std::thread::JoinHandle;
 use std::{fs::File, io::Read, io::Write};
 use log::{debug, error};
 
+use crate::payment::PaymentGate;
+
 /// Default TUN MTU — matches Android VpnService builder config.
 const TUN_MTU: u16 = 1280;
 
@@ -47,6 +49,7 @@ impl TunAdapter {
         transport_mtu: u16,
         hosts: HostMap,
         dns_identity_tx: DnsIdentityTx,
+        payment_gate: Arc<PaymentGate>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -58,6 +61,7 @@ impl TunAdapter {
             let write_fd = unsafe { libc::dup(fd) };
             let file = unsafe { File::from_raw_fd(read_fd) };
             let write_file = unsafe { File::from_raw_fd(write_fd) };
+            let gate = payment_gate.clone();
             std::thread::Builder::new()
                 .name("tun-reader".into())
                 .spawn(move || {
@@ -69,6 +73,7 @@ impl TunAdapter {
                         &stop,
                         &hosts,
                         &dns_identity_tx,
+                        &gate,
                     );
                     outbound_tx
                 })
@@ -137,7 +142,7 @@ fn max_tcp_mss(transport_mtu: u16) -> u16 {
         .saturating_sub(TCP_HEADER)
 }
 
-/// Reader loop: fd → validate → MSS clamp → outbound_tx.
+/// Reader loop: fd → validate → gatekeeper → MSS clamp → outbound_tx.
 fn run_reader(
     file: &File,
     mut write_file: File,
@@ -146,6 +151,7 @@ fn run_reader(
     stop: &AtomicBool,
     hosts: &HostMap,
     dns_identity_tx: &DnsIdentityTx,
+    payment_gate: &PaymentGate,
 ) {
     let max_mss = max_tcp_mss(transport_mtu);
     let mut buf = vec![0u8; TUN_MTU as usize + 100];
@@ -195,6 +201,14 @@ fn run_reader(
         // Android VPN routing should already filter, but double-check.
         if packet[24] != fips::identity::FIPS_ADDRESS_PREFIX {
             continue;
+        }
+
+        // --- Gatekeeper: check if source peer has paid ---
+        // Extract source IPv6 from packet bytes 8..24 (after TUN header).
+        let src_addr = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+        if !payment_gate.check_and_record(&src_addr, packet.len() as u64) {
+            debug!("DROPPED packet from unpaid peer: {}", src_addr);
+            continue; // drop — don't forward to FIPS
         }
 
         // TCP MSS clamp on outbound SYN

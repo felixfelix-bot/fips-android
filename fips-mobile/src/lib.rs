@@ -5,6 +5,8 @@
 
 mod tun_adapter;
 mod dns_intercept;
+mod payment;
+mod tollgate_server;
 
 use fips::upper::dns::DnsIdentityTx;
 use fips::upper::hosts::HostMap;
@@ -75,7 +77,15 @@ pub struct FipsMobileNode {
     /// Channel for pushing DNS-resolved identities into the node's rx_loop
     /// so `register_identity` is called and the node can route to the peer.
     dns_identity_tx: DnsIdentityTx,
+    /// TollGate payment gate — shared between TUN reader and HTTP server.
+    payment_gate: Arc<payment::PaymentGate>,
 }
+
+/// Default Cashu mint for the TollGate relay.
+const DEFAULT_MINT_URL: &str = "https://testnut.minibits.cash";
+/// Default pricing: 1 msat/second, 100 msat/MB.
+const DEFAULT_PRICE_PER_SECOND: u64 = 1;
+const DEFAULT_PRICE_PER_MB: u64 = 100;
 
 /// Errors from the mobile node.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -146,6 +156,19 @@ impl FipsMobileNode {
             node.run_rx_loop().await
         });
 
+        // TollGate payment gate + HTTP server.
+        let payment_gate = Arc::new(payment::PaymentGate::new(
+            DEFAULT_MINT_URL.to_string(),
+            DEFAULT_PRICE_PER_SECOND,
+            DEFAULT_PRICE_PER_MB,
+        ));
+        {
+            let gate = payment_gate.clone();
+            runtime.spawn(async move {
+                tollgate_server::spawn(gate).await;
+            });
+        }
+
         Ok(Arc::new(Self {
             control_tx,
             runtime: Mutex::new(Some(runtime)),
@@ -157,6 +180,7 @@ impl FipsMobileNode {
             transport_fds,
             hosts,
             dns_identity_tx,
+            payment_gate,
         }))
     }
 
@@ -263,6 +287,7 @@ impl FipsMobileNode {
             self.transport_mtu,
             self.hosts.clone(),
             self.dns_identity_tx.clone(),
+            self.payment_gate.clone(),
         );
 
         *self.tun_adapter.lock().unwrap() = Some(adapter);
@@ -278,5 +303,28 @@ impl FipsMobileNode {
             }
         }
         Ok(())
+    }
+
+    // -- TollGate payment management -------------------------------------------
+
+    /// Update TollGate pricing (msats per second, msats per MB).
+    /// Only affects future payments; existing sessions keep their quotas.
+    pub fn set_pricing(&self, per_second: u64, per_mb: u64) {
+        self.payment_gate.set_pricing(per_second, per_mb);
+    }
+
+    /// Number of active payment sessions (includes expired-but-not-reaped).
+    pub fn get_peer_count(&self) -> u64 {
+        self.payment_gate.active_count() as u64
+    }
+
+    /// JSON array of all peer session records.
+    pub fn get_peer_list(&self) -> String {
+        serde_json::to_string(&self.payment_gate.snapshot()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The configured Cashu mint URL.
+    pub fn get_mint_url(&self) -> String {
+        self.payment_gate.mint_url()
     }
 }

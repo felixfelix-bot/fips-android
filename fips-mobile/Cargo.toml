@@ -12,6 +12,7 @@ fips = { path = "../fips", default-features = false, features = ["tun-support"] 
 libc = "0.2"
 uniffi = "0.31"
 tokio = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 thiserror = "2"
@@ -20,6 +21,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 log = "0.4"
 android_logger = "0.14"
 simple-dns = "0.11.2"
+
+# --- Cashu / CDK for TollGate payment verification ---
+# Same git rev as tollgate-android/tollgate-rs for cache warmth.
+cdk = { git = "https://github.com/cashubtc/cdk.git", rev = "63866dc6d7da9796c75365cde97157d464331da1", package = "cdk", default-features = false, features = ["wallet"] }
+cdk-sqlite = { git = "https://github.com/cashubtc/cdk.git", rev = "63866dc6d7da9796c75365cde97157d464331da1", package = "cdk-sqlite", default-features = false, features = ["wallet"] }
+getrandom = "0.3"
 
 [build-dependencies]
 uniffi = { version = "0.31", features = ["build"] }
